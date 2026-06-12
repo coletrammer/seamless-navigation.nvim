@@ -13,7 +13,7 @@ local OSC_PREFIX = "\27]8671;"
 local ST = "\27\\"
 
 -- --- State ---
-local win_history = {} -- A simple list of winids in order of access
+local win_history = {}
 
 -- --- Helpers ---
 
@@ -32,12 +32,8 @@ local function send_osc(payload)
     io.stderr:write(OSC_PREFIX .. payload .. ST)
 end
 
---- Ensures the cursor is visible after a redraw
 local function restore_cursor()
-    -- Using schedule ensures this happens after the current event loop
-    -- processing (like window switching) is done.
     vim.schedule(function()
-        -- Force a redraw to ensure we're synchronized
         vim.cmd("redraw")
         vim.defer_fn(function()
             io.stderr:write("\27[?25h")
@@ -47,7 +43,6 @@ end
 
 local function update_history()
     local curr_win = vim.api.nvim_get_current_win()
-    -- Remove winid if it already exists in history to move it to the front
     for i, winid in ipairs(win_history) do
         if winid == curr_win then
             table.remove(win_history, i)
@@ -56,7 +51,6 @@ local function update_history()
     end
     table.insert(win_history, curr_win)
 
-    -- Clean up: remove invalid windows
     for i = #win_history, 1, -1 do
         if not vim.api.nvim_win_is_valid(win_history[i]) then
             table.remove(win_history, i)
@@ -64,6 +58,7 @@ local function update_history()
     end
 end
 
+-- Updated to use nvim_win_get_position for reliable coordinates
 local function get_tiled_boundaries()
     local wins = vim.api.nvim_tabpage_list_wins(0)
     local min_row, max_row = 9999, 0
@@ -71,14 +66,17 @@ local function get_tiled_boundaries()
 
     for _, winid in ipairs(wins) do
         local config = vim.api.nvim_win_get_config(winid)
-        if config.relative == "" then -- Only tiled windows
-            local info = vim.fn.getwininfo(winid)[1]
-            if info then
-                min_row = math.min(min_row, info.winrow)
-                max_row = math.max(max_row, info.winrow + info.height - 1)
-                min_col = math.min(min_col, info.wincol)
-                max_col = math.max(max_col, info.wincol + info.width - 1)
-            end
+        if config.relative == "" then -- Only tiled windows define the desktop boundary
+            local pos = vim.api.nvim_win_get_position(winid)
+            local top = pos[1] + 1
+            local left = pos[2] + 1
+            local bottom = top + vim.api.nvim_win_get_height(winid) - 1
+            local right = left + vim.api.nvim_win_get_width(winid) - 1
+
+            min_row = math.min(min_row, top)
+            max_row = math.max(max_row, bottom)
+            min_col = math.min(min_col, left)
+            max_col = math.max(max_col, right)
         end
     end
     return min_row, max_row, min_col, max_col
@@ -86,10 +84,7 @@ end
 
 -- --- Core Logic ---
 
---- Handles the 'enter' event by focusing the best matching window
 local function handle_enter(metadata, direction)
-    -- If we told the terminal we handle hiding (h=true),
-    -- we must now reveal it.
     if config.hide_cursor_on_enter then
         restore_cursor()
     end
@@ -114,74 +109,66 @@ local function handle_enter(metadata, direction)
     end
 
     local min_r, max_r, min_c, max_c = get_tiled_boundaries()
-    local target_edge_map = {
-        up = "bottom",
-        down = "top",
-        left = "right",
-        right = "left",
-    }
+    local target_edge_map = { up = "bottom", down = "top", left = "right", right = "left" }
     local entering_at = target_edge_map[direction]
 
     local candidates = {}
     local current_win = vim.api.nvim_get_current_win()
-    local win_infos = vim.fn.getwininfo()
+    local wins = vim.api.nvim_tabpage_list_wins(0)
 
-    for _, info in ipairs(win_infos) do
-        if info.tabnr == vim.fn.tabpagenr() then
-            local win_cfg = vim.api.nvim_win_get_config(info.winid)
-            if win_cfg.relative == "" then
-                local top = info.winrow
-                local bottom = info.winrow + info.height - 1
-                local left = info.wincol
-                local right = info.wincol + info.width - 1
+    for _, winid in ipairs(wins) do
+        local win_cfg = vim.api.nvim_win_get_config(winid)
 
-                -- 1. Use dynamic boundaries instead of hardcoded 1 or editor_h
-                local on_edge = false
-                if entering_at == "top" and top == min_r then
-                    on_edge = true
-                elseif entering_at == "bottom" and bottom == max_r then
-                    on_edge = true
-                elseif entering_at == "left" and left == min_c then
-                    on_edge = true
-                elseif entering_at == "right" and right == max_c then
-                    on_edge = true
+        -- Allow tiled windows OR focusable floating windows (like Snacks/Neo-tree)
+        if win_cfg.relative == "" or win_cfg.focusable then
+            local pos = vim.api.nvim_win_get_position(winid)
+            local top = pos[1] + 1
+            local left = pos[2] + 1
+            local bottom = top + vim.api.nvim_win_get_height(winid) - 1
+            local right = left + vim.api.nvim_win_get_width(winid) - 1
+
+            local on_edge = false
+            if entering_at == "top" and top == min_r then
+                on_edge = true
+            elseif entering_at == "bottom" and bottom == max_r then
+                on_edge = true
+            elseif entering_at == "left" and left == min_c then
+                on_edge = true
+            elseif entering_at == "right" and right == max_c then
+                on_edge = true
+            end
+
+            if on_edge then
+                local aligned = false
+                if direction == "up" or direction == "down" then
+                    aligned = (left <= r_max and r_min <= right)
+                else
+                    aligned = (top <= r_max and r_min <= bottom)
                 end
 
-                -- 2. Check intersection
-                if on_edge then
-                    local aligned = false
-                    if direction == "up" or direction == "down" then
-                        aligned = (left <= r_max and r_min <= right)
-                    else
-                        aligned = (top <= r_max and r_min <= bottom)
+                if aligned then
+                    if winid == current_win then
+                        return
                     end
-
-                    if aligned then
-                        if info.winid == current_win then
-                            return
-                        end
-                        candidates[info.winid] = true
-                    end
+                    candidates[winid] = true
                 end
             end
         end
     end
 
-    -- Pick the candidate that appears latest in our win_history stack
     for i = #win_history, 1, -1 do
         local winid = win_history[i]
         if candidates[winid] then
             vim.api.nvim_set_current_win(winid)
             update_history()
-
             return
         end
     end
 
-    -- If our cache is incomplete just pick the first one.
     for winid in pairs(candidates) do
         vim.api.nvim_set_current_win(winid)
         update_history()
+        break -- Ensures we only fall back to one window, avoiding a focus loop
     end
 end
 
@@ -198,67 +185,48 @@ local function handle_navigate(metadata, direction)
 
     local id = params.id or "0"
     local wrap = params.w == "true"
-
     local old_win = vim.api.nvim_get_current_win()
     local dir_map = { left = "h", right = "l", up = "k", down = "j" }
 
-    -- 1. Attempt standard movement
     if dir_map[direction] then
         vim.cmd("wincmd " .. dir_map[direction])
     end
 
     local new_win = vim.api.nvim_get_current_win()
 
-    -- 2. Check outcomes
     if new_win ~= old_win then
         update_history()
-
-        -- Successful move: Acknowledge only if not wrapping
         if not wrap then
             send_osc("t=acknowledge:id=" .. id .. ";" .. direction)
         end
     else
-        -- Move failed (we hit an edge)
+        -- Fetch coordinates reliably to send the accurate intersection edge
+        local pos = vim.api.nvim_win_get_position(old_win)
+        local top = pos[1] + 1
+        local left = pos[2] + 1
+        local width = vim.api.nvim_win_get_width(old_win)
+        local height = vim.api.nvim_win_get_height(old_win)
+
+        local r_min, r_max
+        if direction == "up" or direction == "down" then
+            r_min, r_max = left, left + width - 1
+        else
+            r_min, r_max = top, top + height - 1
+        end
+
         if wrap then
-            -- INTERNAL WRAP: Jump to the opposite side of the editor
-            -- We simulate an 'enter' event coming from the SAME direction
-            -- to find the windows on the opposite edge.
-
-            -- Example: If moving 'down' and we hit the bottom, we want to
-            -- 'enter' from the 'top'. Our handle_enter logic already
-            -- calculates the entering edge based on the direction.
-
             if config.wrap_internal_navigation then
-                -- We need to provide a range 'r' to mimic the current window's span
-                local info = vim.fn.getwininfo(old_win)[1]
-                local r_min, r_max
-                if direction == "up" or direction == "down" then
-                    r_min, r_max = info.wincol, info.wincol + info.width - 1
-                else
-                    r_min, r_max = info.winrow, info.winrow + info.height - 1
-                end
-
-                -- Synthesize an enter event internally
                 local synthetic_meta = string.format("t=enter:r=%d,%d", r_min, r_max)
                 handle_enter(synthetic_meta, direction)
             end
         else
-            -- EXTERNAL MOVE: Tell the terminal to take over
-            local info = vim.fn.getwininfo(old_win)[1]
-            local r_min, r_max
-            if direction == "up" or direction == "down" then
-                r_min, r_max = info.wincol, info.wincol + info.width - 1
-            else
-                r_min, r_max = info.winrow, info.winrow + info.height - 1
-            end
-
             local resp = string.format("t=navigate:id=%s:r=%d,%d;%s", id, r_min, r_max, direction)
             send_osc(resp)
         end
     end
 end
 
--- --- Event Router ---
+-- --- Event Router & Setup ---
 
 local function on_term_response(args)
     local seq = args.data.sequence
@@ -266,8 +234,6 @@ local function on_term_response(args)
         return
     end
 
-    -- Pattern to capture: metadata ; payload
-    -- (Handling potential BEL \7 or ST \27\\ terminators)
     local metadata, payload = seq:match("8671;([^;]+);?%s*([^%s\27\7]*)")
     if not metadata then
         return
@@ -279,8 +245,6 @@ local function on_term_response(args)
         handle_enter(metadata, payload)
     end
 end
-
--- --- Setup ---
 
 function M.setup(opts)
     config = vim.tbl_extend("force", config, opts or {})
